@@ -153,6 +153,7 @@ optional-dependencies.all = [
   "sqlalchemy[asyncio]>=2,<3",
   "sqlalchemy-spanner>=1.14",
   "tabulate>=0.9",
+  "tangle-sandbox>=0.1.14,<0.3",
   "toolbox-adk>=1,<2",
   "xlrd>=2,<3",
 ]
@@ -331,6 +332,9 @@ optional-dependencies.slack = [
   "aiohttp!=3.14.2",
   "slack-bolt>=1.22",
 ]
+optional-dependencies.tangle = [
+  "tangle-sandbox>=0.1.14,<0.3", # For TangleEnvironment remote sandbox.
+]
 optional-dependencies.teams = [
   # TeamsRunner serves its endpoint with aiohttp directly. See the mcp extra
   # for why 3.14.2 is excluded.
@@ -421,6 +425,7 @@ optional-dependencies.test = [
   "sqlalchemy[asyncio]>=2,<3",
   "sqlalchemy-spanner>=1.14",
   "tabulate>=0.9",
+  "tangle-sandbox>=0.1.14,<0.3",
   "tomli>=2,<3; python_version<'3.11'",
   "xlrd>=2,<3",
 ]
