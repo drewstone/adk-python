@@ -16,9 +16,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 from pathlib import Path
+from pathlib import PurePosixPath
 from typing import TYPE_CHECKING
 
 from typing_extensions import override
@@ -41,6 +43,9 @@ _SANDBOX_HOME = "/home/agent"
 _TIMEOUT_EXIT_CODE = -1
 _TIMEOUT_CODES = frozenset({"TIMEOUT", "PROCESS_TIMEOUT"})
 _MISSING_FILE_CODES = frozenset({"NOT_FOUND"})
+# Python box.exec waits at most 600 seconds. Longer or untimed commands use
+# box.process.spawn instead.
+_EXEC_MAX_SECONDS = 600
 
 
 class TangleEnvironment(BaseEnvironment):
@@ -49,8 +54,8 @@ class TangleEnvironment(BaseEnvironment):
   Provides file CRUD and shell execution inside an isolated remote sandbox.
   One sandbox is created on ``initialize()`` and deleted on ``close()``.
 
-  The sandbox is created without a Tangle coding agent so ADK remains the
-  agent and Tangle supplies the machine. Commands run in ``/home/agent``.
+  The sandbox is created with ``agent=False`` so ADK remains the agent and
+  Tangle supplies the machine. Commands and files use ``/home/agent``.
 
   Requires the ``tangle`` extra: ``pip install google-adk[tangle]``.
   """
@@ -129,33 +134,15 @@ class TangleEnvironment(BaseEnvironment):
       timeout: float | None = None,
       ctx: Context | None = None,
   ) -> ExecutionResult:
-    from tangle_sandbox import ExecOptions
-    from tangle_sandbox import SandboxError
-    from tangle_sandbox import TimeoutError as TangleTimeoutError
-
     if timeout is not None and timeout < 0:
       raise ValueError("timeout must be non-negative or None")
 
     sandbox = await self._ensure_sandbox()
-    timeout_ms = self._command_timeout_ms(timeout)
-    try:
-      result = await sandbox.exec(
-          command,
-          ExecOptions(cwd=_SANDBOX_HOME, timeout_ms=timeout_ms),
-      )
-    except TangleTimeoutError:
-      return ExecutionResult(exit_code=_TIMEOUT_EXIT_CODE, timed_out=True)
-    except SandboxError as e:
-      if e.code in _TIMEOUT_CODES:
-        return ExecutionResult(exit_code=_TIMEOUT_EXIT_CODE, timed_out=True)
-      raise
-
-    return ExecutionResult(
-        exit_code=result.exit_code,
-        stdout=result.stdout,
-        # Python exec merges stderr into stdout, so stderr is empty.
-        stderr=result.stderr,
-    )
+    # Python exec cannot wait longer than 600 seconds. An omitted timeout
+    # means no limit, so that path also uses a background process.
+    if timeout is None or timeout > _EXEC_MAX_SECONDS:
+      return await self._execute_with_process(sandbox, command, timeout)
+    return await self._execute_with_exec(sandbox, command, timeout)
 
   @override
   async def read_file(
@@ -198,6 +185,79 @@ class TangleEnvironment(BaseEnvironment):
       return
     # Binary content uses the documented byte upload path.
     await sandbox.fs.upload_data(resolved, content)
+
+  async def _execute_with_exec(
+      self,
+      sandbox: AsyncSandboxInstance,
+      command: str,
+      timeout: float,
+  ) -> ExecutionResult:
+    from tangle_sandbox import ExecOptions
+    from tangle_sandbox import SandboxError
+    from tangle_sandbox import TimeoutError as TangleTimeoutError
+
+    timeout_ms = self._command_timeout_ms(timeout)
+    try:
+      result = await sandbox.exec(
+          command,
+          ExecOptions(cwd=_SANDBOX_HOME, timeout_ms=timeout_ms),
+      )
+    except TangleTimeoutError:
+      return ExecutionResult(exit_code=_TIMEOUT_EXIT_CODE, timed_out=True)
+    except SandboxError as e:
+      if e.code in _TIMEOUT_CODES:
+        return ExecutionResult(exit_code=_TIMEOUT_EXIT_CODE, timed_out=True)
+      raise
+
+    return ExecutionResult(
+        exit_code=result.exit_code,
+        stdout=result.stdout,
+        # Python exec merges stderr into stdout, so stderr is empty.
+        stderr=result.stderr,
+    )
+
+  async def _execute_with_process(
+      self,
+      sandbox: AsyncSandboxInstance,
+      command: str,
+      timeout: float | None,
+  ) -> ExecutionResult:
+    timeout_ms = None if timeout is None else self._command_timeout_ms(timeout)
+    process = await sandbox.process.spawn(
+        command,
+        cwd=_SANDBOX_HOME,
+        timeout_ms=timeout_ms,
+    )
+    stdout: list[str] = []
+    stderr: list[str] = []
+
+    async def collect() -> int:
+      async for entry in process.logs():
+        if entry.type == "stdout":
+          stdout.append(entry.data)
+        elif entry.type == "stderr":
+          stderr.append(entry.data)
+      return await process.wait()
+
+    try:
+      if timeout is None:
+        exit_code = await collect()
+      else:
+        exit_code = await asyncio.wait_for(collect(), timeout=timeout)
+    except TimeoutError:
+      await process.kill("SIGKILL", tree=True)
+      return ExecutionResult(
+          exit_code=_TIMEOUT_EXIT_CODE,
+          stdout="".join(stdout),
+          stderr="".join(stderr),
+          timed_out=True,
+      )
+
+    return ExecutionResult(
+        exit_code=exit_code,
+        stdout="".join(stdout),
+        stderr="".join(stderr),
+    )
 
   async def _create_sandbox(self) -> AsyncSandboxInstance:
     try:
@@ -287,12 +347,10 @@ class TangleEnvironment(BaseEnvironment):
   def _create_options(self) -> CreateSandboxOptions:
     """Build create options for a command-and-file sandbox.
 
-    ``tangle-sandbox`` 0.2 added ``agent=False`` so the sandbox keeps files
-    and processes without a coding agent. 0.1 only has ``bare=True``, which
-    the current docs describe as command execution and lifecycle without the
-    agent runtime.
+    ``tangle-sandbox`` 0.2.1 uses ``agent=False`` for a machine with files
+    and commands and no coding agent. ``CreateSandboxOptions`` has no
+    ``privilege`` field.
     """
-    from dataclasses import fields
     from typing import cast
 
     from tangle_sandbox import CreateSandboxOptions
@@ -302,29 +360,26 @@ class TangleEnvironment(BaseEnvironment):
     if self._runtime is not None:
       runtime = cast(SandboxRuntime, self._runtime)  # validated in __init__
 
-    options = CreateSandboxOptions(
+    return CreateSandboxOptions(
+        agent=False,
         max_lifetime_seconds=self._timeout,
         environment=self._environment,
         runtime=runtime,
         env=self._env_vars,
         max_spend_usd=self._max_spend_usd,
     )
-    option_names = {field.name for field in fields(CreateSandboxOptions)}
-    # 0.2 added agent=False; 0.1 only exposes bare=True for a machine
-    # without a coding agent.
-    if "agent" in option_names:
-      setattr(options, "agent", False)
-    else:
-      options.bare = True
-    return options
 
-  def _command_timeout_ms(self, timeout: float | None) -> int:
-    seconds = self._timeout if timeout is None else timeout
-    timeout_ms = int(seconds * 1000)
+  def _command_timeout_ms(self, timeout: float) -> int:
+    timeout_ms = int(timeout * 1000)
     if timeout_ms <= 0:
       raise ValueError("timeout must be greater than 0")
     return timeout_ms
 
   def _resolve_path(self, path: str | os.PathLike[str]) -> str:
-    """Resolve a relative path against the sandbox working directory."""
-    return resolve_sandbox_path(path, workspace_root=_SANDBOX_HOME)
+    """Resolve a file path and keep it inside ``/home/agent``."""
+    resolved = resolve_sandbox_path(path, workspace_root=_SANDBOX_HOME)
+    resolved_path = PurePosixPath(resolved)
+    home = PurePosixPath(_SANDBOX_HOME)
+    if resolved_path != home and not resolved_path.is_relative_to(home):
+      raise ValueError(f"Path escapes working directory: {path}")
+    return resolved

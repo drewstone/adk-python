@@ -14,18 +14,47 @@
 
 """Tests for TangleEnvironment."""
 
-from dataclasses import fields
+import asyncio
 from pathlib import Path
 from unittest import mock
 
 from google.adk.integrations.tangle._tangle_environment import TangleEnvironment
 import pytest
-from tangle_sandbox import CreateSandboxOptions
 from tangle_sandbox import ExecResult
 from tangle_sandbox import NotFoundError
 from tangle_sandbox import PartialFailureError
 from tangle_sandbox import SandboxStatus
 from tangle_sandbox import TimeoutError as TangleTimeoutError
+from tangle_sandbox.process import ProcessLogEntry
+
+
+def _make_process(
+    *,
+    exit_code: int = 0,
+    stdout: str = "",
+    stderr: str = "",
+    hang: bool = False,
+) -> mock.MagicMock:
+  """Build a mock AsyncProcess with log and wait stubs."""
+  process = mock.MagicMock(name="AsyncProcess")
+
+  async def _logs():
+    if hang:
+      await asyncio_sleep_forever()
+    if stdout:
+      yield ProcessLogEntry("stdout", stdout, 0)
+    if stderr:
+      yield ProcessLogEntry("stderr", stderr, 0)
+
+  process.logs = _logs
+  process.wait = mock.AsyncMock(return_value=exit_code)
+  process.kill = mock.AsyncMock()
+  return process
+
+
+async def asyncio_sleep_forever() -> None:
+  """Block until the caller cancels the wait."""
+  await asyncio.Future()
 
 
 def _make_sandbox(*, status: SandboxStatus = SandboxStatus.RUNNING):
@@ -41,6 +70,8 @@ def _make_sandbox(*, status: SandboxStatus = SandboxStatus.RUNNING):
   sandbox.fs = mock.MagicMock()
   sandbox.fs.download = mock.AsyncMock()
   sandbox.fs.upload_data = mock.AsyncMock()
+  sandbox.process = mock.MagicMock()
+  sandbox.process.spawn = mock.AsyncMock(return_value=_make_process())
   return sandbox
 
 
@@ -80,11 +111,8 @@ async def test_initialize_creates_sandbox(client_patch, sandbox):
   args, kwargs = client.create.call_args
   assert not kwargs
   options = args[0]
-  option_names = {field.name for field in fields(CreateSandboxOptions)}
-  if "agent" in option_names:
-    assert options.agent is False
-  else:
-    assert options.bare is True
+  assert options.agent is False
+  assert not hasattr(options, "privilege")
   assert options.environment == "universal"
   assert options.runtime == "firecracker"
   assert options.max_lifetime_seconds == 120
@@ -128,21 +156,74 @@ async def test_execute_before_initialize_raises():
 
 async def test_execute_success(client_patch, sandbox):
   sandbox.exec.return_value = ExecResult(exit_code=0, stdout="out", stderr="")
-  env = TangleEnvironment(timeout=200)
+  env = TangleEnvironment()
   await env.initialize()
 
-  result = await env.execute("echo out")
+  result = await env.execute("echo out", timeout=200)
 
   assert result.exit_code == 0
   assert result.stdout == "out"
   assert result.stderr == ""
   assert result.timed_out is False
   sandbox.refresh.assert_awaited()
+  sandbox.process.spawn.assert_not_awaited()
   args, _ = sandbox.exec.call_args
   assert args[0] == "echo out"
   options = args[1]
   assert options.cwd == "/home/agent"
   assert options.timeout_ms == 200000
+
+
+async def test_untimed_execute_uses_process_spawn(client_patch, sandbox):
+  sandbox.process.spawn.return_value = _make_process(
+      exit_code=0, stdout="done\n", stderr="warn\n"
+  )
+  env = TangleEnvironment()
+  await env.initialize()
+
+  result = await env.execute("sleep 1")
+
+  assert result.exit_code == 0
+  assert result.stdout == "done\n"
+  assert result.stderr == "warn\n"
+  assert result.timed_out is False
+  sandbox.exec.assert_not_awaited()
+  sandbox.process.spawn.assert_awaited_once_with(
+      "sleep 1", cwd="/home/agent", timeout_ms=None
+  )
+
+
+async def test_long_execute_uses_process_spawn(client_patch, sandbox):
+  sandbox.process.spawn.return_value = _make_process(stdout="ok")
+  env = TangleEnvironment()
+  await env.initialize()
+
+  result = await env.execute("make", timeout=601)
+
+  assert result.stdout == "ok"
+  sandbox.exec.assert_not_awaited()
+  sandbox.process.spawn.assert_awaited_once_with(
+      "make", cwd="/home/agent", timeout_ms=601000
+  )
+
+
+async def test_process_execute_timeout_kills_process(
+    client_patch, sandbox, monkeypatch
+):
+  process = _make_process(hang=True)
+  sandbox.process.spawn.return_value = process
+  env = TangleEnvironment()
+  await env.initialize()
+  monkeypatch.setattr(
+      "google.adk.integrations.tangle._tangle_environment._EXEC_MAX_SECONDS",
+      0,
+  )
+
+  result = await env.execute("sleep 999", timeout=0.05)
+
+  assert result.timed_out is True
+  assert result.exit_code == -1
+  process.kill.assert_awaited_once_with("SIGKILL", tree=True)
 
 
 async def test_execute_nonzero_exit_is_normal_result(client_patch, sandbox):
@@ -152,7 +233,7 @@ async def test_execute_nonzero_exit_is_normal_result(client_patch, sandbox):
   env = TangleEnvironment()
   await env.initialize()
 
-  result = await env.execute("false")
+  result = await env.execute("false", timeout=30)
 
   assert result.exit_code == 2
   assert result.stdout == "partial\nboom\n"
@@ -181,14 +262,14 @@ async def test_read_file_returns_bytes(client_patch, sandbox):
   sandbox.fs.download.assert_awaited_once_with("/home/agent/notes.txt")
 
 
-async def test_read_file_absolute_path_passthrough(client_patch, sandbox):
-  sandbox.fs.download.return_value = b"x"
+async def test_read_file_rejects_path_outside_home(client_patch, sandbox):
   env = TangleEnvironment()
   await env.initialize()
 
-  await env.read_file("/etc/hostname")
+  with pytest.raises(ValueError, match="escapes working directory"):
+    await env.read_file("/etc/hostname")
 
-  sandbox.fs.download.assert_awaited_once_with("/etc/hostname")
+  sandbox.fs.download.assert_not_awaited()
 
 
 async def test_read_file_missing_raises(client_patch, sandbox):
